@@ -57,8 +57,12 @@ static void can_event_thread(void *arg) {
                 sival = pulse.value.sival_int;
                 mcp25xxfd_event_cb(dev, pulse.code, sival);
 
-                if (pulse.code == CANIFC_EVENT_INTR) {
+                if (dev->platform->gpio_event_attach == NULL) {
                     InterruptUnmask(dev->irq, dev->iid);
+                } else if (dev->platform->gpio_irq_active(dev->cfg.gpio)) {
+                    // Only a falling edge is reported. There is none while the
+                    // chip keeps INT low, so go round again.
+                    MsgSendPulse(dev->coid, CAN_PRIORITY, CANIFC_EVENT_INTR, 0);
                 }
                 break;
             case CANIFC_EVENT_SHUTDOWN:
@@ -72,6 +76,13 @@ static void can_event_thread(void *arg) {
     kthread_exit();
 }
 
+// Ask the event thread to exit and wait for it.
+static void can_stop_event_thread(mcp25xxfd_dev_t *dev) {
+    MsgSendPulse(dev->coid, CAN_PRIORITY, CANIFC_EVENT_SHUTDOWN, 0);
+    pthread_join(dev->tid, NULL);
+    dev->tid = 0;
+}
+
 /**
  * @brief register interrupt callback.
  *
@@ -80,7 +91,9 @@ static void can_event_thread(void *arg) {
  * @return 0 if success, otherwise an associated error code.
  */
 int can_register_event(mcp25xxfd_dev_t *dev) {
-    struct sigevent ev;
+    const mcp25xxfd_platform_t *platform = dev->platform;
+    int err;
+
     /*
      * One thread per interface. dev->tid is zero-initialized (static storage) until
      * pthread_create below sets it, so a non-zero value here means a thread already
@@ -102,11 +115,29 @@ int can_register_event(mcp25xxfd_dev_t *dev) {
     }
     dev->tid = (pthread_t)newtd->td_pt_tid;
 
-    SIGEV_PULSE_INIT(&ev, dev->coid, CAN_PRIORITY, CANIFC_EVENT_INTR, dev->irq);
-    dev->iid = InterruptAttachEvent(dev->irq, &ev, _NTO_INTR_FLAGS_TRK_MSK);
+    if (platform->gpio_event_attach != NULL) {
+        SIGEV_PULSE_INIT(&dev->event, dev->coid, CAN_PRIORITY, CANIFC_EVENT_INTR, 0);
+        err = platform->gpio_event_attach(dev->cfg.gpio, &dev->event);
+        if (err != EOK) {
+            can_stop_event_thread(dev);
+            return err;
+        }
+        // INT may be low already, and then there is no edge to report.
+        MsgSendPulse(dev->coid, CAN_PRIORITY, CANIFC_EVENT_INTR, 0);
+        return 0;
+    }
+
+    dev->irq = platform->gpio_irq_get(dev->cfg.gpio);
+    if (dev->irq == -1) {
+        can_stop_event_thread(dev);
+        return EINVAL;
+    }
+    SIGEV_PULSE_INIT(&dev->event, dev->coid, CAN_PRIORITY, CANIFC_EVENT_INTR, dev->irq);
+    dev->iid = InterruptAttachEvent(dev->irq, &dev->event, _NTO_INTR_FLAGS_TRK_MSK);
     if (dev->iid == -1) {
-        int err = errno;
+        err = errno;
         CAN_LOG_ERR("%s: InterruptAttach failed(%d)", __func__, err);
+        can_stop_event_thread(dev);
         return err;
     }
 
@@ -119,8 +150,10 @@ void can_unregister_event(mcp25xxfd_dev_t *dev) {
         return;
     }
 
-    InterruptDetach(dev->iid);
-    MsgSendPulse(dev->coid, CAN_PRIORITY, CANIFC_EVENT_SHUTDOWN, 0);
-    pthread_join(dev->tid, NULL);
-    dev->tid = 0;
+    if (dev->platform->gpio_event_detach != NULL) {
+        dev->platform->gpio_event_detach(dev->cfg.gpio, &dev->event);
+    } else {
+        InterruptDetach(dev->iid);
+    }
+    can_stop_event_thread(dev);
 }

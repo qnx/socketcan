@@ -71,6 +71,7 @@ typedef struct mcp25xxfd_dev {
     int coid;
     int iid;
     int irq;
+    struct sigevent event;
 
     int fd;
 

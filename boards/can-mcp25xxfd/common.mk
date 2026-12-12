@@ -8,7 +8,8 @@ define PINFO
 PINFO DESCRIPTION=CAN io-sock driver for the Microchip MCP25xxFD SPI CAN-FD controller family
 endef
 
-EXTRA_INCVPATH=$(PROJECT_ROOT)/../../lib/can/public/
+EXTRA_INCVPATH=$(PROJECT_ROOT)/../../lib/can/public/ \
+               $(PROJECT_ROOT)/../../lib/rpi-gpio/resmgr/public/
 
 INTERFACE_PREFIX="can"
 
@@ -30,7 +31,8 @@ config file):
                         skipped.
   gpio=<num>            Required. The GPIO connected to the MCP25xxFD
                         interrupt line. The driver configures the pin
-                        itself.
+                        itself. On the Raspberry Pi 4 it does so through
+                        rpi_gpio, which must be running.
   platform=[auto|rpi4|rpi5|generic]
                         The platform the driver is running on. If
                         "auto", the platform is detected automatically. If

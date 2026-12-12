@@ -31,6 +31,8 @@
 
 #include <stdint.h>
 
+#include <sys/siginfo.h>
+
 /**
  * Initialize the platform support.
  *
@@ -62,7 +64,32 @@ typedef void (*mcp25xxfd_platform_deinitialize_t)(void);
 typedef int (*mcp25xxfd_platform_setup_gpio_t)(uint32_t gpio);
 
 /**
+ * Ask for an event each time the GPIO goes low.
+ *
+ * Only for platforms where a resource manager owns the GPIOs and their
+ * interrupt. Where this is NULL the driver attaches to the interrupt from
+ * gpio_irq_get() itself.
+ *
+ * @param[in]       gpio    The GPIO to watch. It is set up already.
+ * @param[in,out]   event   The event to deliver. It must stay valid until
+ *                          gpio_event_detach() is called with it.
+ *
+ * @return EOK(0) if successful, one of the other errno codes on failure.
+ */
+typedef int (*mcp25xxfd_platform_gpio_event_attach_t)(uint32_t gpio, struct sigevent *event);
+
+/**
+ * Stop the events that gpio_event_attach() asked for.
+ *
+ * @param[in]   gpio    The GPIO that is watched.
+ * @param[in]   event   The event given to gpio_event_attach().
+ */
+typedef void (*mcp25xxfd_platform_gpio_event_detach_t)(uint32_t gpio, struct sigevent *event);
+
+/**
  * Get the IRQ number associated with a GPIO.
+ *
+ * Not used, and may be NULL, where gpio_event_attach() is set.
  *
  * @param[in]   gpio    The GPIO to get the IRQ for.
  *
@@ -101,6 +128,8 @@ struct mcp25xxfd_platform {
     mcp25xxfd_platform_initialize_t initialize;
     mcp25xxfd_platform_deinitialize_t deinitialize;
     mcp25xxfd_platform_setup_gpio_t setup_gpio;
+    mcp25xxfd_platform_gpio_event_attach_t gpio_event_attach;
+    mcp25xxfd_platform_gpio_event_detach_t gpio_event_detach;
     mcp25xxfd_platform_gpio_irq_get_t gpio_irq_get;
     mcp25xxfd_platform_gpio_irq_active_t gpio_irq_active;
     mcp25xxfd_platform_gpio_irq_clear_t gpio_irq_clear;

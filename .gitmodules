@@ -1,3 +1,6 @@
 [submodule "apps/can-utils/can-utils"]
 	path = apps/can-utils/can-utils
 	url = https://github.com/linux-can/can-utils.git
+[submodule "lib/rpi-gpio"]
+	path = lib/rpi-gpio
+	url = https://gitlab.com/qnx/projects/rpi-gpio.git
