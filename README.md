@@ -32,6 +32,11 @@ Each component contains a README.md explaining a bit about the component as well
 > SocketCAN must be cross compiled on your host. Self hosted builds are not currently supported
 
 ### Building drivers
+The can-mcp25xxfd driver needs a header from QNX's
+[rpi-gpio](https://gitlab.com/qnx/projects/rpi-gpio) project, which is a git submodule. Fetch it once
+```
+git submodule update --init lib/rpi-gpio
+```
 To build SocketCAN for QNX simply run the following command from the root directory
 ```
 make

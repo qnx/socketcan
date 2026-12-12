@@ -200,6 +200,10 @@ gpio=<gpio_num>
 The GPIO number used for the MCP25xxFD's INT pin. The driver will automatically
 configure the pin.
 
+On the Raspberry Pi 4 the driver does this through the `rpi_gpio` resource
+manager, which must be running before io-sock loads the driver. No other
+program may have an event registered for the pin.
+
 ### Optional but common hints
 The following hints are all optional but are often used. They all have
 default values if not specified.

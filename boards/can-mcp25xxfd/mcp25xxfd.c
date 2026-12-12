@@ -1567,7 +1567,6 @@ static LIST_HEAD(, mcp25xxfd_dev) s_devs = LIST_HEAD_INITIALIZER(s_devs);
 static mcp25xxfd_dev_t *mcp25xxfd_attach_one(int unit) {
     int rc;
     uint32_t regValue;
-    int irq;
 
     struct ifc_data ifd = {.unit = unit};
     mcp25xxfd_dev_t *ifc = (mcp25xxfd_dev_t *)sockcan_alloc("can", &ifd, sizeof(*ifc));
@@ -1776,14 +1775,8 @@ static mcp25xxfd_dev_t *mcp25xxfd_attach_one(int unit) {
         goto exit;
     }
 
-    if ((irq = ifc->platform->gpio_irq_get(ifc->cfg.gpio)) == -1) {
-        rc = EINVAL;
-        goto exit;
-    }
-
-    ifc->irq = irq;
     if ((rc = can_register_event(ifc)) != EOK) {
-        CAN_LOG_ERR("[%s]: Unable to enable/register IRQ %d for GPIO %u. Error=%s", ifc->dev.ifp->if_xname, irq, ifc->cfg.gpio, strerror(rc));
+        CAN_LOG_ERR("[%s]: Unable to enable/register the interrupt of GPIO %u. Error=%s", ifc->dev.ifp->if_xname, ifc->cfg.gpio, strerror(rc));
         goto exit;
     }
 

@@ -13,78 +13,45 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 
-#include <sys/mman.h>
+#include <sys/neutrino.h>
+#include <sys/rpi_gpio.h>
 
 #include <hw/libsockcan.h>
 #include <sockcan_debug.h>
 
 #include "platform.h"
 
-// These #defines are copied from the BSP's bcm2711.h
-#define BCM2711_GPIO_BASE                   0xfe200000
-#define BCM2711_GPIO_SIZE                   0x100
-#define BCM2711_GPIO_FSEL0                  (0x00)
-#define BCM2711_GPIO_FSEL1                  (0x04)
-#define BCM2711_GPIO_FSEL2                  (0x08)
-#define BCM2711_GPIO_FSEL3                  (0x0c)
-#define BCM2711_GPIO_FSEL4                  (0x10)
-#define BCM2711_GPIO_FSEL5                  (0x14)
-#define BCM2711_GPIO_SET0                   (0x1c)
-#define BCM2711_GPIO_SET1                   (0x20)
-#define BCM2711_GPIO_CLR0                   (0x28)
-#define BCM2711_GPIO_CLR1                   (0x2c)
-#define BCM2711_GPIO_LEV0                   (0x34)
-#define BCM2711_GPIO_LEV1                   (0x38)
-#define BCM2711_GPIO_EDS0                   (0x40)
-#define BCM2711_GPIO_EDS1                   (0x44)
-#define BCM2711_GPIO_REN0                   (0x4c)
-#define BCM2711_GPIO_REN1                   (0x50)
-#define BCM2711_GPIO_FEN0                   (0x58)
-#define BCM2711_GPIO_FEN1                   (0x5c)
-#define BCM2711_GPIO_HEN0                   (0x64)
-#define BCM2711_GPIO_HEN1                   (0x68)
-#define BCM2711_GPIO_LEN0                   (0x70)
-#define BCM2711_GPIO_LEN1                   (0x74)
-#define BCM2711_GPIO_AREN0                  (0x7c)
-#define BCM2711_GPIO_AREN1                  (0x80)
-#define BCM2711_GPIO_AFEN0                  (0x88)
-#define BCM2711_GPIO_AFEN1                  (0x8c)
-#define BCM2711_GPIO_PULL0                  (0xe4)
-#define BCM2711_GPIO_PULL1                  (0xe8)
-#define BCM2711_GPIO_PULL2                  (0xec)
-#define BCM2711_GPIO_PULL3                  (0xf0)
-#define BCM2711_GPIO_IRQ0                   (96+49)
-#define BCM2711_GPIO_IRQ1                   (96+50)
-#define BCM2711_GPIO_IRQ2                   (96+51)
-#define BCM2711_GPIO_IRQ3                   (96+52)
+extern int close(int fd);
 
-#define BCM2711_GPIO_MIN        0
-#define BCM2711_GPIO_MAX        27
+/*
+ * On the Raspberry Pi 4 the GPIOs belong to the rpi_gpio resource manager.
+ *
+ * GPIOs 0-27 share one interrupt, and rpi_gpio handles it. So the driver does
+ * not touch the GPIO registers or the interrupt. It asks rpi_gpio to set up the
+ * pin and to send an event when the pin goes low. When io-sock goes away, for
+ * whatever reason, its connection closes and rpi_gpio turns the interrupt off.
+ */
+#define RPI_GPIO_PATH "/dev/gpio/msg"
 
-_Static_assert(BCM2711_GPIO_MIN == 0, "GPIO asserts at runtime assume BCM2711_GPIO_MIN == 0");
-_Static_assert(BCM2711_GPIO_MAX <= 27, "Code only supports GPIOs <= 27");
-
-static volatile uint32_t *Rpi4Regs = NULL;
+static int GpioFd = -1;
 
 static int rpi4_initialize(void) {
     int rc;
 
-    if (Rpi4Regs != NULL) {
+    if (GpioFd != -1) {
         // Already initialized.
         return EOK;
     }
 
-    Rpi4Regs = mmap(0, __PAGESIZE, PROT_NOCACHE|PROT_READ|PROT_WRITE, MAP_PHYS | MAP_SHARED, NOFD, BCM2711_GPIO_BASE);
-    if (Rpi4Regs == MAP_FAILED) {
+    GpioFd = open(RPI_GPIO_PATH, O_RDWR | O_CLOEXEC);
+    if (GpioFd == -1) {
         rc = errno;
-        Rpi4Regs = NULL;
-        CAN_LOG_ERR("Unable to map RPI4's GPIO registers. Error=%s", strerror(rc));
+        CAN_LOG_ERR("Unable to open %s. Is rpi_gpio running? Error=%s", RPI_GPIO_PATH, strerror(rc));
         return rc;
     }
 
@@ -92,86 +59,108 @@ static int rpi4_initialize(void) {
 }
 
 static void rpi4_deinitialize(void) {
-    if (Rpi4Regs != NULL) {
-        munmap((void*)Rpi4Regs, __PAGESIZE);
-        Rpi4Regs = NULL;
+    if (GpioFd != -1) {
+        close(GpioFd);
+        GpioFd = -1;
     }
 }
 
-// Clear the interrupt bit
-static void rpi4_gpio_irq_clear(uint32_t gpio) {
-    assert(gpio <= BCM2711_GPIO_MAX);
+// Send one command to rpi_gpio. A value it returns replaces *value.
+static int rpi4_gpio_msg(uint16_t command, uint32_t gpio, unsigned *value) {
+    rpi_gpio_msg_t msg = {
+        .hdr.type = _IO_MSG,
+        .hdr.mgrid = RPI_GPIO_IOMGR,
+        .hdr.subtype = command,
+        .gpio = gpio,
+        .value = *value
+    };
 
-    Rpi4Regs[BCM2711_GPIO_EDS0 / 4] = (1 << gpio);
+    if (MsgSend(GpioFd, &msg, sizeof(msg), &msg, sizeof(msg)) == -1) {
+        return errno;
+    }
+    *value = msg.value;
+    return EOK;
+}
+
+// Set what rpi_gpio watches the GPIO for, and the event it sends.
+static int rpi4_gpio_watch(uint32_t gpio, unsigned detect, const struct sigevent *event) {
+    rpi_gpio_event_t msg = {
+        .hdr.type = _IO_MSG,
+        .hdr.mgrid = RPI_GPIO_IOMGR,
+        .hdr.subtype = RPI_GPIO_ADD_EVENT,
+        .gpio = gpio,
+        .detect = detect,
+        .event = *event,
+        .match = 1
+    };
+
+    return (MsgSend(GpioFd, &msg, sizeof(msg), NULL, 0) == -1) ? errno : EOK;
 }
 
 static int rpi4_setup_gpio(uint32_t gpio) {
-    int reg;
-    int shift;
+    unsigned value;
+    int rc;
 
     // Before I do anything, make sure the gpio I want is valid for this platform.
-    if (gpio > BCM2711_GPIO_MAX) {
+    if (gpio >= RPI_GPIO_NUM) {
         CAN_LOG_ERR("GPIO %d is out of range for RPI4. Must be between %d and %d.",
-               gpio, BCM2711_GPIO_MIN, BCM2711_GPIO_MAX);
+               gpio, 0, RPI_GPIO_NUM - 1);
         return EINVAL;
     }
-    // Program gpio to be an pulled-up input with a low level trigger'ed interrupt
-    // Function (want input GPIO = 0b000)
-    reg = (BCM2711_GPIO_FSEL0 + (gpio / 10)) / 4;
-    shift = (gpio % 10) * 3;
-    Rpi4Regs[reg] = (Rpi4Regs[reg] & ~(0x7 << shift));
-    // Pull-up (0b01)
-    reg = (BCM2711_GPIO_PULL0 + (gpio / 16)) / 4;
-    shift = (gpio % 16) * 2;
-    Rpi4Regs[reg] = (Rpi4Regs[reg] & ~(0x3 << shift)) | (0x01 << shift);
-    // low-level trigger'ed interrupt. Disables the other types of interrupts
-    // for this GPIO.
-    Rpi4Regs[BCM2711_GPIO_REN0/4] &= ~(1 << gpio);
-    Rpi4Regs[BCM2711_GPIO_FEN0/4] &= ~(1 << gpio);
-    Rpi4Regs[BCM2711_GPIO_HEN0/4] &= ~(1 << gpio);
-    Rpi4Regs[BCM2711_GPIO_LEN0/4] |= 1 << gpio;
 
-    // Clear an interrupt event if there was one.
-    // If it was legit, it will be raised again as the level from the MCP2515
-    // will still be low.
-    rpi4_gpio_irq_clear(gpio);
+    // A pulled-up input
+    value = RPI_GPIO_FUNC_IN;
+    if ((rc = rpi4_gpio_msg(RPI_GPIO_SET_SELECT, gpio, &value)) != EOK) {
+        CAN_LOG_ERR("Unable to make GPIO %d an input. Error=%s", gpio, strerror(rc));
+        return rc;
+    }
+    value = RPI_GPIO_PUD_UP;
+    if ((rc = rpi4_gpio_msg(RPI_GPIO_PUD, gpio, &value)) != EOK) {
+        CAN_LOG_ERR("Unable to turn on the pull-up of GPIO %d. Error=%s", gpio, strerror(rc));
+        return rc;
+    }
 
     return EOK;
 }
 
+static int rpi4_gpio_event_attach(uint32_t gpio, struct sigevent *event) {
+    int rc;
 
-static int rpi4_gpio_irq_get(uint32_t gpio) {
-    // Get the IRQ associated with the gpio
-    assert(gpio <= BCM2711_GPIO_MAX);
+    // rpi_gpio puts the GPIO number in the event's value.
+    SIGEV_MAKE_UPDATEABLE(event);
+    if (MsgRegisterEvent(event, GpioFd) == -1) {
+        return errno;
+    }
 
-    // On the RPI4, GPIO interrupt's are routed via four lines, which are then
-    // exposed via a specific interrupt in the GIC-400 from the video-core block.
-    // The BCM2711_GPIO_IRQ* #defines are the actual GIC-400 interrupt number
-    // (as seen by the processor).
-    // GPIO_IRQ0 is for bank0 GPIOs (0-27)
-    // GPIO_IRQ1 is for bank1 GPIOs (28-45)
-    // GPIO_IRQ2 is for bank1 GPIOs (46-57)
-    // GPIO_IRQ3 is for ALL GPIOs
-    //
-    // We only support GPIOS 0-27 so only need IRQ0
-    return BCM2711_GPIO_IRQ0;
+    // EBUSY means that another client already watches this GPIO.
+    if ((rc = rpi4_gpio_watch(gpio, RPI_EVENT_EDGE_FALLING, event)) != EOK) {
+        MsgUnregisterEvent(event);
+    }
+    return rc;
 }
 
-// Check if the GPIO's interrupt is 'active'
+static void rpi4_gpio_event_detach(uint32_t gpio, struct sigevent *event) {
+    rpi4_gpio_watch(gpio, RPI_EVENT_NONE, event);
+    MsgUnregisterEvent(event);
+}
+
+// The MCP25xxFD holds the GPIO low for as long as it has something to report.
 static int rpi4_gpio_irq_active(uint32_t gpio) {
-    int bit;
+    unsigned value = 0;
 
-    assert(gpio <= BCM2711_GPIO_MAX);
+    return rpi4_gpio_msg(RPI_GPIO_READ, gpio, &value) == EOK && value == 0;
+}
 
-    bit = Rpi4Regs[BCM2711_GPIO_EDS0 / 4] & (1 << gpio);
-    return bit != 0;
+static void rpi4_gpio_irq_clear(uint32_t gpio) {
+    // Nothing to do. rpi_gpio clears the interrupt before it sends the event.
 }
 
 const mcp25xxfd_platform_t Mcp25xxfdPlatformRpi4 = {
     .initialize = rpi4_initialize,
     .deinitialize = rpi4_deinitialize,
     .setup_gpio = rpi4_setup_gpio,
-    .gpio_irq_get = rpi4_gpio_irq_get,
+    .gpio_event_attach = rpi4_gpio_event_attach,
+    .gpio_event_detach = rpi4_gpio_event_detach,
     .gpio_irq_active = rpi4_gpio_irq_active,
     .gpio_irq_clear = rpi4_gpio_irq_clear
 };
