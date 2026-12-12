@@ -117,11 +117,11 @@ static int rpi4_setup_gpio(uint32_t gpio) {
     }
     // Program gpio to be an pulled-up input with a low level trigger'ed interrupt
     // Function (want input GPIO = 0b000)
-    reg = (BCM2711_GPIO_FSEL0 + (gpio / 10)) / 4;
+    reg = BCM2711_GPIO_FSEL0 / 4 + gpio / 10;
     shift = (gpio % 10) * 3;
     Rpi4Regs[reg] = (Rpi4Regs[reg] & ~(0x7 << shift));
     // Pull-up (0b01)
-    reg = (BCM2711_GPIO_PULL0 + (gpio / 16)) / 4;
+    reg = BCM2711_GPIO_PULL0 / 4 + gpio / 16;
     shift = (gpio % 16) * 2;
     Rpi4Regs[reg] = (Rpi4Regs[reg] & ~(0x3 << shift)) | (0x01 << shift);
     // low-level trigger'ed interrupt. Disables the other types of interrupts
